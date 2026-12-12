@@ -10,105 +10,225 @@ struct VNZaloApp: App {
     }
 }
 
+enum AppTab: Hashable {
+    case chat
+    case settings
+}
+
 struct ContentView: View {
     @StateObject private var store = WebViewStore()
-    @State private var useDesktopUA = true
-
-    private let targetURL = URL(string: "https://chat.zalo.me")!
+    @State private var selectedTab: AppTab = .chat
+    @AppStorage("desktopMode") private var desktopMode = true
 
     var body: some View {
-        NavigationStack {
-            ZaloWebView(url: targetURL, store: store)
-                .ignoresSafeArea(.container, edges: .bottom)
-                .navigationTitle("vnzalo")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItemGroup(placement: .topBarLeading) {
-                        Button {
-                            store.webView.goBack()
-                        } label: {
-                            Image(systemName: "chevron.left")
-                        }
-                        .disabled(!store.canGoBack)
+        TabView(selection: $selectedTab) {
+            ZStack {
+                ZaloWebView(store: store, desktopMode: desktopMode)
+                    .ignoresSafeArea(.container, edges: [.top])
 
-                        Button {
-                            store.webView.goForward()
-                        } label: {
-                            Image(systemName: "chevron.right")
-                        }
-                        .disabled(!store.canGoForward)
-                    }
-
-                    ToolbarItemGroup(placement: .topBarTrailing) {
-                        Button {
-                            useDesktopUA.toggle()
-                            store.applyUserAgent(desktop: useDesktopUA)
-                            store.webView.reload()
-                        } label: {
-                            Image(systemName: useDesktopUA ? "desktopcomputer" : "iphone")
-                        }
-
-                        Button {
-                            store.webView.reload()
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                    }
+                if store.isLoading {
+                    ProgressView()
+                        .controlSize(.large)
+                        .padding(16)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
                 }
+
+                if let error = store.errorMessage {
+                    VStack(spacing: 12) {
+                        Image(systemName: "wifi.exclamationmark")
+                            .font(.system(size: 36))
+                            .foregroundStyle(.secondary)
+                        Text("Không tải được giao diện")
+                            .font(.headline)
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal)
+                        Button("Thử lại") {
+                            store.reloadOrHome()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .padding(24)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    .padding()
+                }
+            }
+            .tabItem {
+                Label("Tin nhắn", systemImage: "message.fill")
+            }
+            .tag(AppTab.chat)
+
+            SettingsView(store: store, desktopMode: $desktopMode, onOpenChat: {
+                selectedTab = .chat
+            })
+            .tabItem {
+                Label("Cài đặt", systemImage: "gearshape.fill")
+            }
+            .tag(AppTab.settings)
+        }
+        .tint(Color(red: 0.0, green: 0.41, blue: 1.0))
+        .onAppear {
+            store.loadInitialIfNeeded(desktop: desktopMode)
         }
     }
 }
 
+struct SettingsView: View {
+    @ObservedObject var store: WebViewStore
+    @Binding var desktopMode: Bool
+    let onOpenChat: () -> Void
+    @State private var clearedAlert = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Phiên bản & Giao diện") {
+                    Toggle("Chế độ giao diện Desktop (khuyên dùng)", isOn: $desktopMode)
+                        .onChange(of: desktopMode) { newValue in
+                            store.reloadWithMode(desktop: newValue)
+                        }
+
+                    Button("Tải lại trang hiện tại") {
+                        store.reloadOrHome()
+                        onOpenChat()
+                    }
+
+                    Button("Mở trang đăng nhập tài khoản") {
+                        store.loadLoginPage(desktop: desktopMode)
+                        onOpenChat()
+                    }
+                }
+
+                Section("Tài khoản & Dữ liệu") {
+                    Button("Đăng xuất & Xóa toàn bộ cookie", role: .destructive) {
+                        store.clearSessionAndReload(desktop: desktopMode)
+                        clearedAlert = true
+                    }
+                }
+
+                Section("Trạng thái") {
+                    LabeledContent("URL hiện tại", value: store.currentURLString)
+                        .font(.caption)
+                    LabeledContent("Phạm vi", value: "Web client (nhắn tin, gọi web)")
+                        .font(.caption)
+                }
+            }
+            .navigationTitle("vnzalo")
+            .alert("Đã xóa phiên đăng nhập", isPresented: $clearedAlert) {
+                Button("OK") {
+                    onOpenChat()
+                }
+            }
+        }
+    }
+}
+
+@MainActor
 final class WebViewStore: ObservableObject {
-    @Published var canGoBack = false
-    @Published var canGoForward = false
+    @Published var isLoading = false
+    @Published var errorMessage: String?
+    @Published var currentURLString = "https://chat.zalo.me/"
 
     let webView: WKWebView
+    private var hasLoadedOnce = false
 
-    private let desktopUA =
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
-    private let mobileUA =
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1"
+    private let chatURL = URL(string: "https://chat.zalo.me/")!
+    private let loginURL = URL(string: "https://id.zalo.me/account/login?continue=https%3A%2F%2Fchat.zalo.me%2F")!
 
     init() {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
 
         let prefs = WKWebpagePreferences()
         prefs.allowsContentJavaScript = true
+        prefs.preferredContentMode = .desktop
         config.defaultWebpagePreferences = prefs
 
         self.webView = WKWebView(frame: .zero, configuration: config)
         self.webView.allowsBackForwardNavigationGestures = true
-        applyUserAgent(desktop: true)
+        self.webView.scrollView.contentInsetAdjustmentBehavior = .automatic
     }
 
-    func applyUserAgent(desktop: Bool) {
-        webView.customUserAgent = desktop ? desktopUA : mobileUA
+    func loadInitialIfNeeded(desktop: Bool) {
+        guard !hasLoadedOnce else { return }
+        hasLoadedOnce = true
+        applyMode(desktop: desktop)
+        load(url: chatURL)
+    }
+
+    func reloadWithMode(desktop: Bool) {
+        applyMode(desktop: desktop)
+        reloadOrHome()
+    }
+
+    func loadLoginPage(desktop: Bool) {
+        applyMode(desktop: desktop)
+        load(url: loginURL)
+    }
+
+    func reloadOrHome() {
+        errorMessage = nil
+        if webView.url != nil {
+            webView.reload()
+        } else {
+            load(url: chatURL)
+        }
+    }
+
+    func clearSessionAndReload(desktop: Bool) {
+        let dataStore = webView.configuration.websiteDataStore
+        let types = WKWebsiteDataStore.allWebsiteDataTypes()
+        dataStore.fetchDataRecords(ofTypes: types) { [weak self] records in
+            dataStore.removeData(ofTypes: types, for: records) {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.applyMode(desktop: desktop)
+                    self.load(url: self.loginURL)
+                }
+            }
+        }
+    }
+
+    private func applyMode(desktop: Bool) {
+        webView.configuration.defaultWebpagePreferences.preferredContentMode = desktop ? .desktop : .mobile
+        webView.customUserAgent = desktop
+            ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+            : nil
+    }
+
+    private func load(url: URL) {
+        errorMessage = nil
+        isLoading = true
+        currentURLString = url.absoluteString
+        webView.load(URLRequest(url: url))
     }
 }
 
 struct ZaloWebView: UIViewRepresentable {
-    let url: URL
     @ObservedObject var store: WebViewStore
+    let desktopMode: Bool
 
     func makeCoordinator() -> Coordinator {
         Coordinator(store: store)
     }
 
-    func makeUIView(context: Context) -> WKWebView {
+    func makeUIView(context: Context) -> UIView {
+        let container = UIView(frame: .zero)
         let wv = store.webView
         wv.navigationDelegate = context.coordinator
         wv.uiDelegate = context.coordinator
-        if wv.url == nil {
-            wv.load(URLRequest(url: url))
-        }
-        return wv
+        wv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        wv.frame = container.bounds
+        container.addSubview(wv)
+        return container
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    func updateUIView(_ uiView: UIView, context: Context) {}
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         private let store: WebViewStore
@@ -117,9 +237,55 @@ struct ZaloWebView: UIViewRepresentable {
             self.store = store
         }
 
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            Task { @MainActor in
+                store.isLoading = true
+                store.errorMessage = nil
+                if let url = webView.url?.absoluteString {
+                    store.currentURLString = url
+                }
+            }
+        }
+
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            store.canGoBack = webView.canGoBack
-            store.canGoForward = webView.canGoForward
+            Task { @MainActor in
+                store.isLoading = false
+                if let url = webView.url?.absoluteString {
+                    store.currentURLString = url
+                }
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            handleError(error)
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            handleError(error)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            Task { @MainActor in
+                store.isLoading = false
+                webView.reload()
+            }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            guard let url = navigationAction.request.url, let scheme = url.scheme?.lowercased() else {
+                decisionHandler(.allow)
+                return
+            }
+            // Chặn redirect ra app Zalo gốc / App Store để giữ phiên trong webview
+            if scheme != "http" && scheme != "https" && scheme != "about" && scheme != "blob" && scheme != "data" {
+                decisionHandler(.cancel)
+                return
+            }
+            decisionHandler(.allow)
         }
 
         func webView(
@@ -142,6 +308,17 @@ struct ZaloWebView: UIViewRepresentable {
             decisionHandler: @escaping (WKPermissionDecision) -> Void
         ) {
             decisionHandler(.grant)
+        }
+
+        private func handleError(_ error: Error) {
+            let nsError = error as NSError
+            if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+                return
+            }
+            Task { @MainActor in
+                store.isLoading = false
+                store.errorMessage = error.localizedDescription
+            }
         }
     }
 }
