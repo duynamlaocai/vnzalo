@@ -116,7 +116,7 @@ struct SettingsView: View {
                 Section("Trạng thái") {
                     LabeledContent("URL hiện tại", value: store.currentURLString)
                         .font(.caption)
-                    LabeledContent("Phạm vi", value: "Web client (nhắn tin, gọi web)")
+                    LabeledContent("Lịch sử điều hướng", value: store.lastRedirectNote)
                         .font(.caption)
                 }
             }
@@ -135,6 +135,7 @@ final class WebViewStore: ObservableObject {
     @Published var isLoading = false
     @Published var errorMessage: String?
     @Published var currentURLString = "https://chat.zalo.me/"
+    @Published var lastRedirectNote = "-"
     var desktopMode = true
     var redirectGuardCount = 0
 
@@ -144,18 +145,40 @@ final class WebViewStore: ObservableObject {
     let chatURL = URL(string: "https://chat.zalo.me/")!
     let loginURL = URL(string: "https://id.zalo.me/account/login?continue=https%3A%2F%2Fchat.zalo.me%2F")!
 
-    private static let desktopSpoofJS = """
-    try {
-      Object.defineProperty(navigator, 'platform', { get: () => 'MacIntel' });
-      Object.defineProperty(navigator, 'maxTouchPoints', { get: () => 0 });
-      Object.defineProperty(navigator, 'vendor', { get: () => 'Apple Computer, Inc.' });
-      Object.defineProperty(window, 'orientation', { get: () => undefined });
-      Object.defineProperty(screen, 'width', { get: () => 1440 });
-      Object.defineProperty(screen, 'height', { get: () => 900 });
-      Object.defineProperty(screen, 'availWidth', { get: () => 1440 });
-      Object.defineProperty(screen, 'availHeight', { get: () => 900 });
+    private static let desktopSpoofStartJS = """
+    (function() {
+      function def(obj, prop, val) {
+        try {
+          Object.defineProperty(obj, prop, { get: function() { return val; }, configurable: true });
+        } catch (e) {}
+      }
+      def(Navigator.prototype, 'platform', 'MacIntel');
+      def(Navigator.prototype, 'maxTouchPoints', 0);
+      def(Navigator.prototype, 'vendor', 'Apple Computer, Inc.');
+      def(window, 'orientation', undefined);
+      def(Screen.prototype, 'width', 1440);
+      def(Screen.prototype, 'height', 900);
+      def(Screen.prototype, 'availWidth', 1440);
+      def(Screen.prototype, 'availHeight', 900);
       try { delete window.ontouchstart; } catch (e) {}
-    } catch (e) {}
+    })();
+    """
+
+    private static let desktopViewportEndJS = """
+    (function() {
+      try {
+        var host = location.hostname || '';
+        if (host.indexOf('chat.zalo.me') !== -1) {
+          var meta = document.querySelector('meta[name="viewport"]');
+          if (!meta) {
+            meta = document.createElement('meta');
+            meta.name = 'viewport';
+            document.head.appendChild(meta);
+          }
+          meta.content = 'width=1024';
+        }
+      } catch (e) {}
+    })();
     """
 
     init() {
@@ -166,8 +189,16 @@ final class WebViewStore: ObservableObject {
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
 
         let ucc = WKUserContentController()
-        let script = WKUserScript(source: Self.desktopSpoofJS, injectionTime: .atDocumentStart, forMainFrameOnly: false)
-        ucc.addUserScript(script)
+        ucc.addUserScript(WKUserScript(
+            source: Self.desktopSpoofStartJS,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        ))
+        ucc.addUserScript(WKUserScript(
+            source: Self.desktopViewportEndJS,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true
+        ))
         config.userContentController = ucc
 
         let prefs = WKWebpagePreferences()
@@ -324,13 +355,18 @@ struct ZaloWebView: UIViewRepresentable {
 
             if store.desktopMode, url.host?.lowercased() == "zalo.me" {
                 let path = url.path.lowercased()
-                if (path == "" || path == "/" || path == "/vi" || path == "/vi/" || path == "/pc" || path == "/pc/") && store.redirectGuardCount < 2 {
-                    store.redirectGuardCount += 1
-                    decisionHandler(.cancel, preferences)
+                if path == "" || path == "/" || path == "/vi" || path == "/vi/" || path == "/pc" || path == "/pc/" {
                     Task { @MainActor in
-                        store.webView.load(URLRequest(url: store.loginURL))
+                        store.lastRedirectNote = "Blocked redirect: \(url.absoluteString)"
                     }
-                    return
+                    if store.redirectGuardCount < 1 {
+                        store.redirectGuardCount += 1
+                        decisionHandler(.cancel, preferences)
+                        Task { @MainActor in
+                            store.webView.load(URLRequest(url: store.chatURL))
+                        }
+                        return
+                    }
                 }
             }
 
@@ -361,7 +397,6 @@ struct ZaloWebView: UIViewRepresentable {
 
         private func handleError(_ error: Error) {
             let nsError = error as NSError
-            // Bỏ qua NSURLErrorCancelled (-999) và WebKitErrorFrameLoadInterruptedByPolicyChange (102)
             if (nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled)
                 || (nsError.domain == "WebKitErrorDomain" && nsError.code == 102) {
                 return
