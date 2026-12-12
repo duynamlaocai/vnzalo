@@ -1,3 +1,4 @@
+import SafariServices
 import SwiftUI
 import WebKit
 
@@ -18,6 +19,7 @@ enum AppTab: Hashable {
 struct ContentView: View {
     @StateObject private var store = WebViewStore()
     @State private var selectedTab: AppTab = .chat
+    @State private var showSafariSheet = false
     @AppStorage("desktopMode") private var desktopMode = true
 
     var body: some View {
@@ -45,10 +47,17 @@ struct ContentView: View {
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal)
-                        Button("Thử lại") {
-                            store.reloadOrHome()
+                        HStack(spacing: 12) {
+                            Button("Thử lại") {
+                                store.reloadOrHome()
+                            }
+                            .buttonStyle(.borderedProminent)
+
+                            Button("Mở Safari tích hợp") {
+                                showSafariSheet = true
+                            }
+                            .buttonStyle(.bordered)
                         }
-                        .buttonStyle(.borderedProminent)
                     }
                     .padding(24)
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
@@ -60,9 +69,12 @@ struct ContentView: View {
             }
             .tag(AppTab.chat)
 
-            SettingsView(store: store, desktopMode: $desktopMode, onOpenChat: {
-                selectedTab = .chat
-            })
+            SettingsView(
+                store: store,
+                desktopMode: $desktopMode,
+                onOpenChat: { selectedTab = .chat },
+                onOpenSafari: { showSafariSheet = true }
+            )
             .tabItem {
                 Label("Cài đặt", systemImage: "gearshape.fill")
             }
@@ -72,18 +84,44 @@ struct ContentView: View {
         .onAppear {
             store.loadInitialIfNeeded(desktop: desktopMode)
         }
+        .fullScreenCover(isPresented: $showSafariSheet) {
+            SafariView(url: store.chatURL)
+                .ignoresSafeArea()
+        }
     }
+}
+
+struct SafariView: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        let config = SFSafariViewController.Configuration()
+        config.entersReaderIfAvailable = false
+        config.barCollapsingEnabled = true
+        let vc = SFSafariViewController(url: url, configuration: config)
+        vc.dismissButtonStyle = .close
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: SFSafariViewController, context: Context) {}
 }
 
 struct SettingsView: View {
     @ObservedObject var store: WebViewStore
     @Binding var desktopMode: Bool
     let onOpenChat: () -> Void
+    let onOpenSafari: () -> Void
     @State private var clearedAlert = false
 
     var body: some View {
         NavigationStack {
             List {
+                Section("Trình duyệt chuẩn (khuyên dùng nếu web trắng/kẹt QR)") {
+                    Button("Mở bằng Safari tích hợp (chuẩn 100%)") {
+                        onOpenSafari()
+                    }
+                }
+
                 Section("Phiên bản & Giao diện") {
                     Toggle("Chế độ giao diện Desktop (khuyên dùng)", isOn: $desktopMode)
                         .onChange(of: desktopMode) { newValue in
@@ -145,25 +183,6 @@ final class WebViewStore: ObservableObject {
     let chatURL = URL(string: "https://chat.zalo.me/")!
     let loginURL = URL(string: "https://id.zalo.me/account/login?continue=https%3A%2F%2Fchat.zalo.me%2F")!
 
-    private static let desktopSpoofStartJS = """
-    (function() {
-      function def(obj, prop, val) {
-        try {
-          Object.defineProperty(obj, prop, { get: function() { return val; }, configurable: true });
-        } catch (e) {}
-      }
-      def(Navigator.prototype, 'platform', 'MacIntel');
-      def(Navigator.prototype, 'maxTouchPoints', 0);
-      def(Navigator.prototype, 'vendor', 'Apple Computer, Inc.');
-      def(window, 'orientation', undefined);
-      def(Screen.prototype, 'width', 1440);
-      def(Screen.prototype, 'height', 900);
-      def(Screen.prototype, 'availWidth', 1440);
-      def(Screen.prototype, 'availHeight', 900);
-      try { delete window.ontouchstart; } catch (e) {}
-    })();
-    """
-
     private static let desktopViewportEndJS = """
     (function() {
       try {
@@ -189,11 +208,6 @@ final class WebViewStore: ObservableObject {
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
 
         let ucc = WKUserContentController()
-        ucc.addUserScript(WKUserScript(
-            source: Self.desktopSpoofStartJS,
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: false
-        ))
         ucc.addUserScript(WKUserScript(
             source: Self.desktopViewportEndJS,
             injectionTime: .atDocumentEnd,
