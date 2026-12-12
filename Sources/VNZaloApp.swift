@@ -23,7 +23,7 @@ struct ContentView: View {
     var body: some View {
         TabView(selection: $selectedTab) {
             ZStack {
-                ZaloWebView(store: store, desktopMode: desktopMode)
+                ZaloWebView(store: store)
                     .ignoresSafeArea(.container, edges: [.top])
 
                 if store.isLoading {
@@ -90,13 +90,18 @@ struct SettingsView: View {
                             store.reloadWithMode(desktop: newValue)
                         }
 
-                    Button("Tải lại trang hiện tại") {
-                        store.reloadOrHome()
+                    Button("Mở Zalo Web Chat (chat.zalo.me)") {
+                        store.loadChatPage(desktop: desktopMode)
                         onOpenChat()
                     }
 
                     Button("Mở trang đăng nhập tài khoản") {
                         store.loadLoginPage(desktop: desktopMode)
+                        onOpenChat()
+                    }
+
+                    Button("Tải lại trang hiện tại") {
+                        store.reloadOrHome()
                         onOpenChat()
                     }
                 }
@@ -130,12 +135,20 @@ final class WebViewStore: ObservableObject {
     @Published var isLoading = false
     @Published var errorMessage: String?
     @Published var currentURLString = "https://chat.zalo.me/"
+    var desktopMode = true
 
     let webView: WKWebView
     private var hasLoadedOnce = false
 
-    private let chatURL = URL(string: "https://chat.zalo.me/")!
-    private let loginURL = URL(string: "https://id.zalo.me/account/login?continue=https%3A%2F%2Fchat.zalo.me%2F")!
+    let chatURL = URL(string: "https://chat.zalo.me/")!
+    let loginURL = URL(string: "https://id.zalo.me/account/login?continue=https%3A%2F%2Fchat.zalo.me%2F")!
+
+    private static let desktopSpoofJS = """
+    try {
+      Object.defineProperty(navigator, 'platform', { get: () => 'MacIntel' });
+      Object.defineProperty(navigator, 'maxTouchPoints', { get: () => 0 });
+    } catch (e) {}
+    """
 
     init() {
         let config = WKWebViewConfiguration()
@@ -143,6 +156,11 @@ final class WebViewStore: ObservableObject {
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
+
+        let ucc = WKUserContentController()
+        let script = WKUserScript(source: Self.desktopSpoofJS, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+        ucc.addUserScript(script)
+        config.userContentController = ucc
 
         let prefs = WKWebpagePreferences()
         prefs.allowsContentJavaScript = true
@@ -163,7 +181,12 @@ final class WebViewStore: ObservableObject {
 
     func reloadWithMode(desktop: Bool) {
         applyMode(desktop: desktop)
-        reloadOrHome()
+        load(url: chatURL)
+    }
+
+    func loadChatPage(desktop: Bool) {
+        applyMode(desktop: desktop)
+        load(url: chatURL)
     }
 
     func loadLoginPage(desktop: Bool) {
@@ -195,7 +218,7 @@ final class WebViewStore: ObservableObject {
     }
 
     private func applyMode(desktop: Bool) {
-        webView.configuration.defaultWebpagePreferences.preferredContentMode = desktop ? .desktop : .mobile
+        desktopMode = desktop
         webView.customUserAgent = desktop
             ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
             : nil
@@ -211,7 +234,6 @@ final class WebViewStore: ObservableObject {
 
 struct ZaloWebView: UIViewRepresentable {
     @ObservedObject var store: WebViewStore
-    let desktopMode: Bool
 
     func makeCoordinator() -> Coordinator {
         Coordinator(store: store)
@@ -274,18 +296,35 @@ struct ZaloWebView: UIViewRepresentable {
         func webView(
             _ webView: WKWebView,
             decidePolicyFor navigationAction: WKNavigationAction,
-            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+            preferences: WKWebpagePreferences,
+            decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
         ) {
+            preferences.allowsContentJavaScript = true
+            preferences.preferredContentMode = store.desktopMode ? .desktop : .mobile
+
             guard let url = navigationAction.request.url, let scheme = url.scheme?.lowercased() else {
-                decisionHandler(.allow)
+                decisionHandler(.allow, preferences)
                 return
             }
-            // Chặn redirect ra app Zalo gốc / App Store để giữ phiên trong webview
+
             if scheme != "http" && scheme != "https" && scheme != "about" && scheme != "blob" && scheme != "data" {
-                decisionHandler(.cancel)
+                decisionHandler(.cancel, preferences)
                 return
             }
-            decisionHandler(.allow)
+
+            // Nếu bị đẩy về trang tải app zalo.me/vi hoặc zalo.me/pc thì kéo về lại chat.zalo.me
+            if store.desktopMode, url.host?.lowercased() == "zalo.me" {
+                let path = url.path.lowercased()
+                if path == "" || path == "/" || path == "/vi" || path == "/vi/" || path == "/pc" || path == "/pc/" {
+                    decisionHandler(.cancel, preferences)
+                    Task { @MainActor in
+                        store.loadChatPage(desktop: true)
+                    }
+                    return
+                }
+            }
+
+            decisionHandler(.allow, preferences)
         }
 
         func webView(
