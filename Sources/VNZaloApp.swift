@@ -136,6 +136,7 @@ final class WebViewStore: ObservableObject {
     @Published var errorMessage: String?
     @Published var currentURLString = "https://chat.zalo.me/"
     var desktopMode = true
+    var redirectGuardCount = 0
 
     let webView: WKWebView
     private var hasLoadedOnce = false
@@ -147,6 +148,13 @@ final class WebViewStore: ObservableObject {
     try {
       Object.defineProperty(navigator, 'platform', { get: () => 'MacIntel' });
       Object.defineProperty(navigator, 'maxTouchPoints', { get: () => 0 });
+      Object.defineProperty(navigator, 'vendor', { get: () => 'Apple Computer, Inc.' });
+      Object.defineProperty(window, 'orientation', { get: () => undefined });
+      Object.defineProperty(screen, 'width', { get: () => 1440 });
+      Object.defineProperty(screen, 'height', { get: () => 900 });
+      Object.defineProperty(screen, 'availWidth', { get: () => 1440 });
+      Object.defineProperty(screen, 'availHeight', { get: () => 900 });
+      try { delete window.ontouchstart; } catch (e) {}
     } catch (e) {}
     """
 
@@ -175,27 +183,32 @@ final class WebViewStore: ObservableObject {
     func loadInitialIfNeeded(desktop: Bool) {
         guard !hasLoadedOnce else { return }
         hasLoadedOnce = true
+        redirectGuardCount = 0
         applyMode(desktop: desktop)
         load(url: chatURL)
     }
 
     func reloadWithMode(desktop: Bool) {
+        redirectGuardCount = 0
         applyMode(desktop: desktop)
         load(url: chatURL)
     }
 
     func loadChatPage(desktop: Bool) {
+        redirectGuardCount = 0
         applyMode(desktop: desktop)
         load(url: chatURL)
     }
 
     func loadLoginPage(desktop: Bool) {
+        redirectGuardCount = 0
         applyMode(desktop: desktop)
         load(url: loginURL)
     }
 
     func reloadOrHome() {
         errorMessage = nil
+        redirectGuardCount = 0
         if webView.url != nil {
             webView.reload()
         } else {
@@ -204,6 +217,7 @@ final class WebViewStore: ObservableObject {
     }
 
     func clearSessionAndReload(desktop: Bool) {
+        redirectGuardCount = 0
         let dataStore = webView.configuration.websiteDataStore
         let types = WKWebsiteDataStore.allWebsiteDataTypes()
         dataStore.fetchDataRecords(ofTypes: types) { [weak self] records in
@@ -239,18 +253,14 @@ struct ZaloWebView: UIViewRepresentable {
         Coordinator(store: store)
     }
 
-    func makeUIView(context: Context) -> UIView {
-        let container = UIView(frame: .zero)
+    func makeUIView(context: Context) -> WKWebView {
         let wv = store.webView
         wv.navigationDelegate = context.coordinator
         wv.uiDelegate = context.coordinator
-        wv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        wv.frame = container.bounds
-        container.addSubview(wv)
-        return container
+        return wv
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {}
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         private let store: WebViewStore
@@ -312,13 +322,13 @@ struct ZaloWebView: UIViewRepresentable {
                 return
             }
 
-            // Nếu bị đẩy về trang tải app zalo.me/vi hoặc zalo.me/pc thì kéo về lại chat.zalo.me
             if store.desktopMode, url.host?.lowercased() == "zalo.me" {
                 let path = url.path.lowercased()
-                if path == "" || path == "/" || path == "/vi" || path == "/vi/" || path == "/pc" || path == "/pc/" {
+                if (path == "" || path == "/" || path == "/vi" || path == "/vi/" || path == "/pc" || path == "/pc/") && store.redirectGuardCount < 2 {
+                    store.redirectGuardCount += 1
                     decisionHandler(.cancel, preferences)
                     Task { @MainActor in
-                        store.loadChatPage(desktop: true)
+                        store.webView.load(URLRequest(url: store.loginURL))
                     }
                     return
                 }
@@ -351,7 +361,9 @@ struct ZaloWebView: UIViewRepresentable {
 
         private func handleError(_ error: Error) {
             let nsError = error as NSError
-            if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+            // Bỏ qua NSURLErrorCancelled (-999) và WebKitErrorFrameLoadInterruptedByPolicyChange (102)
+            if (nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled)
+                || (nsError.domain == "WebKitErrorDomain" && nsError.code == 102) {
                 return
             }
             Task { @MainActor in
