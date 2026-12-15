@@ -1,58 +1,23 @@
-name: Build vnzalo IPA
+name: Build Vnzalo IPA (TrollStore)
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, zaloca-rust ]
   workflow_dispatch:
 
 jobs:
   build-ipa:
     runs-on: macos-latest
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Select Xcode
-        run: |
-          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer || true
-          xcodebuild -version
-
-      - name: Install XcodeGen and ldid
-        run: brew install xcodegen ldid
-
-      - name: Generate Xcode Project
-        run: xcodegen generate
-
-      - name: Build Unsigned Release App
-        run: |
-          xcodebuild \
-            -project vnzalo.xcodeproj \
-            -scheme vnzalo \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            ARCHS=arm64
-
-      - name: Sign with ldid & Package IPA
-        run: |
-          VER=$(grep 'MARKETING_VERSION:' project.yml | sed -E 's/.*"([^"]+)".*/\1/')
-          BLD=$(grep 'CURRENT_PROJECT_VERSION:' project.yml | sed -E 's/.*"([^"]+)".*/\1/')
-          IPA_NAME="vnzalo-v${VER}-b${BLD}.ipa"
-          echo "IPA_NAME=${IPA_NAME}" >> $GITHUB_ENV
-          echo "ARTIFACT_NAME=vnzalo-v${VER}-b${BLD}" >> $GITHUB_ENV
-          rm -rf Payload *.ipa
-          mkdir -p Payload
-          cp -R build/Build/Products/Release-iphoneos/vnzalo.app Payload/
-          ldid -Sentitlements.plist Payload/vnzalo.app
-          zip -qry "${IPA_NAME}" Payload
-
-      - name: Upload IPA Artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          name: ${{ env.ARTIFACT_NAME }}
-          path: ${{ env.IPA_NAME }}
+          targets: aarch64-apple-ios
+      - name: Install ldid
+        run: brew install ldid
+      - name: Build & Sign Vnzalo IPA
+        run: tr -d '\r' < scripts/build_ipa.sh > /tmp/build_ipa.sh && chmod +x /tmp/build_ipa.sh && /tmp/build_ipa.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Vnzalo-trollstore-ipa
+          path: Vnzalo-v*-ios15-trollstore.ipa
