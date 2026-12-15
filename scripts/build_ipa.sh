@@ -16,7 +16,7 @@ mkdir -p "Payload/${APP_NAME}.app"
 xcrun --sdk iphoneos clang -arch arm64 -isysroot "${SDK}" -miphoneos-version-min=15.0 \
   ios/main.m target/aarch64-apple-ios/release/libvnzalo_ios.a \
   -framework UIKit -framework Foundation -framework CoreGraphics \
-  -framework QuartzCore -framework OpenGLES -framework GLKit \
+  -framework QuartzCore -framework Metal -framework MetalKit \
   -framework Security -framework SystemConfiguration \
   -o "Payload/${APP_NAME}.app/${APP_NAME}"
 
